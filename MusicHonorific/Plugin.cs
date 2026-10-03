@@ -22,6 +22,7 @@ public sealed class Plugin : IDalamudPlugin
     public HonorificIpc HonorificIpc { get; init; }
     private string lastHonorificTitle = string.Empty;
     private DateTime? syncCycleStart; // set when song begins, never reset on song change
+    private DateTime? reassertTitleAfter; // when set, re-apply our title only once this time passes
 
     public readonly WindowSystem WindowSystem = new("MusicHonorific");
     private ConfigWindow ConfigWindow { get; init; }
@@ -33,6 +34,7 @@ public sealed class Plugin : IDalamudPlugin
 
         MediaWatcher = new MediaWatcher();
         HonorificIpc = new HonorificIpc(PluginInterface);
+        HonorificIpc.OnLocalTitleChanged += OnLocalTitleChanged;
         Framework.Update += OnFrameworkUpdate;
 
         ConfigWindow = new ConfigWindow(this);
@@ -66,6 +68,7 @@ public sealed class Plugin : IDalamudPlugin
         PluginInterface.UiBuilder.OpenConfigUi -= ToggleConfigUi;
         PluginInterface.UiBuilder.OpenMainUi -= ToggleMainUi;
         Framework.Update -= OnFrameworkUpdate;
+        HonorificIpc.OnLocalTitleChanged -= OnLocalTitleChanged;
         
         WindowSystem.RemoveAllWindows();
 
@@ -75,6 +78,32 @@ public sealed class Plugin : IDalamudPlugin
         CommandManager.RemoveHandler(CommandName);
 
         MediaWatcher.Dispose();
+        HonorificIpc.Dispose();
+    }
+
+    /// <summary>
+    /// Event-driven reaction to external Honorific title changes. Honorific broadcasts the local
+    /// player's current title (empty when reset to default) whenever it changes, so we no longer
+    /// have to poll. When another app clears or overwrites our title while we are actively syncing,
+    /// we wait a short grace period before reclaiming it. All of our titles contain the \u266a note
+    /// marker, so a reported title without it (or an empty one) means something else took over.
+    /// </summary>
+    private void OnLocalTitleChanged(string titleJson)
+    {
+        if (!Configuration.EnableHonorificSync) return;
+        if (!syncCycleStart.HasValue) return; // not currently driving a title
+
+        var stillOurs = !string.IsNullOrEmpty(titleJson) && titleJson.Contains('\u266a');
+        if (stillOurs)
+        {
+            reassertTitleAfter = null; // our title is live again — cancel any pending reclaim
+            return;
+        }
+
+        // Another plugin/app overwrote or cleared our title. Debounce the reclaim so we do not
+        // fight it frame-by-frame (which causes a visible flicker). Push back the deadline on
+        // every external change so we only re-apply after it has been quiet for the grace period.
+        reassertTitleAfter = DateTime.UtcNow.AddSeconds(ReassertGraceSeconds);
     }
 
     private void OnFrameworkUpdate(IFramework framework)
@@ -95,6 +124,7 @@ public sealed class Plugin : IDalamudPlugin
             if (syncCycleStart.HasValue)
             {
                 syncCycleStart = null;
+                reassertTitleAfter = null;
                 lastHonorificTitle = string.Empty;
                 HonorificIpc.ClearTitle();
             }
@@ -103,6 +133,15 @@ public sealed class Plugin : IDalamudPlugin
 
         // Song is playing — start cycle timer on first song
         syncCycleStart ??= DateTime.UtcNow;
+
+        // An external overwrite was detected recently: hold off reclaiming until the grace period
+        // elapses so we do not flicker against the other plugin. Once it passes, force a re-apply.
+        if (reassertTitleAfter.HasValue)
+        {
+            if (DateTime.UtcNow < reassertTitleAfter.Value) return;
+            reassertTitleAfter = null;
+            lastHonorificTitle = string.Empty;
+        }
 
         // 60-second cycle: 0–49s = normal title, 50–59s = branding.
         // The branding alternates each cycle between the source message and the plugin promo.
@@ -156,6 +195,7 @@ public sealed class Plugin : IDalamudPlugin
     private const int TitleMaxLen = 32;
     private const double ScrollStepSeconds = 0.3;  // time per one-character advance
     private const double ScrollPauseSeconds = 5; // hold at the start and the end before looping
+    private const double ReassertGraceSeconds = 5; // wait after an external overwrite before reclaiming
 
     /// <summary>
     /// Builds the Honorific title string. The ♪ prefix and suffix stay fixed while the
@@ -210,6 +250,7 @@ public sealed class Plugin : IDalamudPlugin
     public void ForceHonorificUpdate()
     {
         syncCycleStart = DateTime.UtcNow;
+        reassertTitleAfter = null; // cancel any pending grace period so the push is immediate
         lastHonorificTitle = string.Empty; // invalidate cache so OnFrameworkUpdate pushes immediately
     }
 }
